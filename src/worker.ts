@@ -3,12 +3,12 @@ import { requiredDatabaseUrl } from "./config.js";
 import { processBatch } from "./dispatcher.js";
 import { PgStore } from "./pg-store.js";
 
-// The worker runs the queue loop until SIGINT or SIGTERM.
 async function main(): Promise<void> {
   const pool = new pg.Pool({ connectionString: requiredDatabaseUrl(), max: 5 });
   const store = new PgStore(pool);
   const pollMs = Math.max(1000, Number(process.env.WORKER_POLL_MS ?? "3000") || 3000);
   let running = true;
+  // Finish the current batch before closing the database pool.
   process.once("SIGINT", () => { running = false; });
   process.once("SIGTERM", () => { running = false; });
 
