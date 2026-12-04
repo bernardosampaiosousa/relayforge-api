@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Pool } from "pg";
 import { HttpError } from "./errors.js";
+import { MAX_ATTEMPTS } from "./retry.js";
 import type {
   Account, ClaimedDelivery, DeliverySummary, NewEvent, NewWebhookEndpoint,
   QueuedEvent, Repository, WebhookEndpoint
@@ -151,10 +152,23 @@ export class PgStore implements Repository {
       id: string; event_id: string; attempts: number; event_type: string;
       payload: Record<string, unknown>; url: string; signing_secret: string;
     }>(
-      `WITH picked AS (
+      `WITH exhausted AS (
          SELECT id FROM deliveries
-         WHERE (status IN ('pending', 'retrying') AND next_attempt_at <= now())
-            OR (status = 'processing' AND updated_at < now() - INTERVAL '3 minutes')
+         WHERE attempts >= $2 AND (
+           (status IN ('pending', 'retrying') AND next_attempt_at <= now())
+           OR (status = 'processing' AND updated_at < now() - INTERVAL '3 minutes')
+         )
+         FOR UPDATE SKIP LOCKED LIMIT $1
+       ), failed AS (
+         UPDATE deliveries d SET status = 'failed',
+           last_error = 'Attempt limit reached; delivery outcome may be unknown', updated_at = now()
+         FROM exhausted e WHERE d.id = e.id
+       ), picked AS (
+         SELECT id FROM deliveries
+         WHERE attempts < $2 AND (
+           (status IN ('pending', 'retrying') AND next_attempt_at <= now())
+           OR (status = 'processing' AND updated_at < now() - INTERVAL '3 minutes')
+         )
          ORDER BY next_attempt_at
          FOR UPDATE SKIP LOCKED LIMIT $1
        ), updated AS (
@@ -164,7 +178,7 @@ export class PgStore implements Repository {
        SELECT d.id, d.event_id, d.attempts, ev.event_type, ev.payload, ep.url, ep.signing_secret
        FROM updated d
        JOIN events ev ON ev.id = d.event_id
-       JOIN endpoints ep ON ep.id = d.endpoint_id`, [limit]
+       JOIN endpoints ep ON ep.id = d.endpoint_id`, [limit, MAX_ATTEMPTS]
     );
     return result.rows.map(row => ({
       id: row.id, eventId: row.event_id, attempts: row.attempts,
