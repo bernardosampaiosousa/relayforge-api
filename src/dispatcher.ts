@@ -14,7 +14,6 @@ function canRetry(status: number): boolean {
   return status === 408 || status === 425 || status === 429 || status >= 500;
 }
 
-// Sends one claimed job and saves either the success or its next retry time.
 export async function processDelivery(
   repository: Repository,
   delivery: ClaimedDelivery,
