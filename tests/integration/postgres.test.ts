@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { Pool } from "pg";
 import { PgStore } from "../../src/pg-store.js";
+import { MAX_ATTEMPTS } from "../../src/retry.js";
 
 let pool: Pool;
 let store: PgStore;
@@ -89,6 +90,21 @@ describe("webhook persistence with PostgreSQL", () => {
     const reclaimed = await store.claimDueDeliveries(1);
     expect(reclaimed).toHaveLength(1);
     expect(reclaimed[0]).toMatchObject({ id: first.id, attempts: 2 });
+  });
+
+  it("fails expired final attempts without claiming them again", async () => {
+    await queueOneEvent();
+    const first = (await store.claimDueDeliveries(1))[0]!;
+    await pool.query(
+      "UPDATE deliveries SET attempts = $2, updated_at = now() - INTERVAL '4 minutes' WHERE id = $1",
+      [first.id, MAX_ATTEMPTS]
+    );
+
+    const [a, b] = await Promise.all([store.claimDueDeliveries(1), store.claimDueDeliveries(1)]);
+    expect([...a, ...b]).toHaveLength(0);
+    await store.markDelivered(first.id, 200, MAX_ATTEMPTS);
+    const result = await pool.query("SELECT status, attempts FROM deliveries WHERE id = $1", [first.id]);
+    expect(result.rows[0]).toMatchObject({ status: "failed", attempts: MAX_ATTEMPTS });
   });
 
   it("ignores status updates from a worker whose claim expired", async () => {
