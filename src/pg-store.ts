@@ -12,7 +12,6 @@ type DbEndpoint = {
   enabled: boolean; created_at: Date;
 };
 
-// Converts database field names and timestamps to the shape returned by the API.
 function toEndpoint(row: DbEndpoint): WebhookEndpoint {
   return {
     id: row.id,
@@ -24,7 +23,6 @@ function toEndpoint(row: DbEndpoint): WebhookEndpoint {
   };
 }
 
-// Keeps SQL in one place so routes and workers only deal with application data.
 export class PgStore implements Repository {
   constructor(private readonly pool: Pool) {}
 
@@ -57,7 +55,6 @@ export class PgStore implements Repository {
     return { id, email, passwordHash };
   }
 
-  // Saves a destination under its owner, including the secret used for signatures.
   async createEndpoint(userId: string, endpoint: NewWebhookEndpoint, secret: string): Promise<WebhookEndpoint> {
     const id = randomUUID();
     const result = await this.pool.query<DbEndpoint>(
@@ -197,7 +194,6 @@ export class PgStore implements Repository {
     );
   }
 
-  // No more retries once the maximum attempt count is reached.
   async markFailed(id: string, responseCode: number | null, reason: string, attempt: number): Promise<void> {
     await this.pool.query(
       `UPDATE deliveries SET status = 'failed', response_code = $2, last_error = $3,
@@ -206,7 +202,6 @@ export class PgStore implements Repository {
     );
   }
 
-  // Set next_attempt_at so the worker knows when to retry.
   async markRetrying(id: string, responseCode: number | null, reason: string, retryAt: Date, attempt: number): Promise<void> {
     await this.pool.query(
       `UPDATE deliveries SET status = 'retrying', response_code = $2, last_error = $3,
