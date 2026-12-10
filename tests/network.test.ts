@@ -31,4 +31,8 @@ describe("Outbound webhook addresses", () => {
     await expect(resolvePublicAddress("receiver.example", async () => []))
       .rejects.toBeInstanceOf(UnsafeDestinationError);
   });
+  it("bounds a stalled DNS lookup", async () => {
+    await expect(resolvePublicAddress("receiver.example", () => new Promise(() => {}), 10))
+      .rejects.toThrow("Webhook DNS lookup timed out");
+  });
 });
