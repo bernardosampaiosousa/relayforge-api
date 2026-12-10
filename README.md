@@ -98,9 +98,9 @@ If you post the same event again with the same idempotency key and payload, you 
 
 I used a separate worker instead of sending webhooks inside the API request because receivers may be slow or unreachable. Publishing the event and enqueuing deliveries happen in one transaction, so a failed write doesn't leave half an event behind.
 
-Two workers can poll at once because Postgres locks claimed rows. A job left in `processing` for over three minutes becomes eligible again. Status updates check the attempt number, so a worker holding an expired claim can't overwrite the result of a newer attempt. The delivery signature is calculated over the exact serialized JSON body, not a reconstructed object.
+Two workers can poll at once because Postgres locks claimed rows. Each worker claims at most four deliveries and starts them concurrently; it waits for all of them to settle before polling again. A job left in `processing` for over three minutes becomes eligible again. If recording a successful HTTP delivery fails, the worker leaves that claim for lease recovery instead of classifying the database failure as a receiver failure. The receiver may still see a duplicate after recovery. Status updates check the attempt number, so a worker holding an expired claim can't overwrite the result of a newer attempt. The delivery signature is calculated over the exact serialized JSON body, not a reconstructed object.
 
-Before each outbound request, the worker resolves the hostname and checks every returned IP address. It connects using one of those checked addresses while keeping the original hostname for TLS verification. This matters because checking DNS and then letting the HTTP client resolve the name again would leave a DNS-rebinding gap. Redirects are not followed.
+Before each outbound request, the worker resolves the hostname and checks every returned IP address. It connects using one of those checked addresses while keeping the original hostname for TLS verification. This matters because checking DNS and then letting the HTTP client resolve the name again would leave a DNS-rebinding gap. Redirects are not followed. DNS waiting is bounded to five seconds, followed by a six-second HTTPS deadline. The underlying system DNS lookup may still finish later, but no webhook is sent after the lookup deadline.
 
 Relevant files:
 

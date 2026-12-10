@@ -31,16 +31,19 @@ export async function processDelivery(
       "x-relayforge-attempt": String(delivery.attempts),
       "x-relayforge-signature": signWebhook(body, delivery.signingSecret)
     });
+  } catch (error: unknown) {
+    reason = error instanceof Error ? error.message : "Delivery failed";
+    permanentFailure = error instanceof UnsafeDestinationError;
+  }
+
+  // Persistence errors are not receiver errors. Leave the claim for lease recovery.
+  if (status !== null) {
     if (status >= 200 && status < 300) {
       await repository.markDelivered(delivery.id, status, delivery.attempts);
       return;
     }
     reason = `Destination returned HTTP ${status}`;
-    // Retrying a permanent 4xx (or a redirect) just repeats the same bad request.
     permanentFailure = !canRetry(status);
-  } catch (error: unknown) {
-    reason = error instanceof Error ? error.message : "Delivery failed";
-    permanentFailure = error instanceof UnsafeDestinationError;
   }
 
   if (permanentFailure || delivery.attempts >= MAX_ATTEMPTS) {
@@ -50,15 +53,25 @@ export async function processDelivery(
   }
 }
 
-// Small batches keep one worker from monopolizing the queue.
+const MAX_CONCURRENT_DELIVERIES = 4;
+
+// Claim only as many deliveries as can start immediately.
 export async function processBatch(
   repository: Repository,
   transport: DeliveryTransport = httpsTransport,
-  limit = 20
+  limit = MAX_CONCURRENT_DELIVERIES
 ): Promise<number> {
-  const deliveries = await repository.claimDueDeliveries(limit);
-  for (const delivery of deliveries) {
-    await processDelivery(repository, delivery, transport);
+  if (!Number.isSafeInteger(limit) || limit < 1) {
+    throw new RangeError("Delivery limit must be a positive integer");
+  }
+  const deliveries = await repository.claimDueDeliveries(Math.min(limit, MAX_CONCURRENT_DELIVERIES));
+  // Drain the entire batch before polling again or closing the pool.
+  const results = await Promise.allSettled(
+    deliveries.map(delivery => processDelivery(repository, delivery, transport))
+  );
+  const failures = results.filter(result => result.status === "rejected");
+  if (failures.length > 0) {
+    throw new Error(`Could not persist or process ${failures.length} of ${deliveries.length} deliveries; lease recovery will handle unfinished claims`);
   }
   return deliveries.length;
 }

@@ -69,4 +69,49 @@ describe("Webhook worker", () => {
     expect(await processBatch(store, { async deliver() { return 200; } })).toBe(1);
     expect(store.delivered).toHaveLength(1);
   });
+  it("claims at most four jobs and starts all of them before waiting", async () => {
+    const store = new FakeStore();
+    for (let i = 0; i < 6; i++) store.due.push({ ...job(), id: String(i) });
+    let started = 0;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let allStarted!: () => void;
+    const ready = new Promise<void>(resolve => { allStarted = resolve; });
+    const batch = processBatch(store, {
+      async deliver() {
+        if (++started === 4) allStarted();
+        await gate;
+        return 204;
+      }
+    }, 20);
+    await ready;
+    expect(store.due).toHaveLength(2);
+    expect(store.delivered).toHaveLength(0);
+    release();
+    expect(await batch).toBe(4);
+    expect(store.delivered).toHaveLength(4);
+  });
+
+  it("does not schedule an HTTP retry when saving success fails", async () => {
+    const store = new FakeStore();
+    store.markDelivered = async () => { throw new Error("database unavailable"); };
+    await expect(processDelivery(store, job(), { async deliver() { return 204; } }))
+      .rejects.toThrow("database unavailable");
+    expect(store.retrying).toHaveLength(0);
+    expect(store.failed).toHaveLength(0);
+  });
+
+  it("drains other deliveries even if one persistence operation fails", async () => {
+    const store = new FakeStore();
+    store.due.push(job(), { ...job(), id: "other" });
+    const save = store.markDelivered.bind(store);
+    store.markDelivered = async (id, status, attempt) => {
+      if (id === "delivery-123") throw new Error("database unavailable");
+      await save(id, status, attempt);
+    };
+    await expect(processBatch(store, { async deliver() { return 200; } }))
+      .rejects.toThrow("1 of 2 deliveries");
+    expect(store.delivered).toEqual([{ id: "other", status: 200, attempt: 1 }]);
+    expect(store.retrying).toHaveLength(0);
+  });
 });
