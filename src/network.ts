@@ -42,8 +42,22 @@ export function isPublicAddress(address: string): boolean {
 type Resolver = (hostname: string) => Promise<LookupAddress[]>;
 const systemResolver: Resolver = hostname => lookup(hostname, { all: true, order: "verbatim" });
 
-export async function resolvePublicAddress(hostname: string, resolver: Resolver = systemResolver): Promise<LookupAddress> {
-  const addresses = await resolver(hostname);
+export async function resolvePublicAddress(
+  hostname: string, resolver: Resolver = systemResolver, timeoutMs = 5000
+): Promise<LookupAddress> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let addresses: LookupAddress[];
+  try {
+    // DNS happens before the HTTPS timeout. Bound the wait separately.
+    addresses = await Promise.race([
+      resolver(hostname),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("Webhook DNS lookup timed out")), timeoutMs);
+      })
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
   // Reject mixed public/private DNS answers instead of choosing the convenient one.
   if (addresses.length === 0 || addresses.some(item => item.family !== isIP(item.address) || !isPublicAddress(item.address))) {
     throw new UnsafeDestinationError("Webhook hostname must resolve only to public IP addresses");
