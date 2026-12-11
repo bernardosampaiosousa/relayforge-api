@@ -107,6 +107,38 @@ describe("webhook persistence with PostgreSQL", () => {
     expect(result.rows[0]).toMatchObject({ status: "failed", attempts: MAX_ATTEMPTS });
   });
 
+  it("replays a failed delivery once without reusing an old attempt", async () => {
+    const { user, event } = await queueOneEvent();
+    const other = await store.createUser("other@example.com", "test-only");
+    const endpoint = (await store.listEndpoints(user.id))[0]!;
+    const first = (await store.claimDueDeliveries(1))[0]!;
+    await store.markFailed(first.id, 400, "test failure", first.attempts);
+    await expect(store.replayDelivery(other.id, first.id, 1)).rejects.toMatchObject({ statusCode: 404 });
+    await expect(store.setEndpointEnabled(other.id, endpoint.id, false)).rejects.toMatchObject({ statusCode: 404 });
+    await store.setEndpointEnabled(user.id, endpoint.id, false);
+    expect((await store.enqueueEvent(user.id, { ...event, idempotencyKey: "disabled-event" })).deliveriesQueued).toBe(0);
+    await expect(store.replayDelivery(user.id, first.id, 1)).rejects.toMatchObject({ statusCode: 409 });
+    await store.setEndpointEnabled(user.id, endpoint.id, true);
+    const results = await Promise.allSettled([
+      store.replayDelivery(user.id, first.id, 1), store.replayDelivery(user.id, first.id, 1)
+    ]);
+    expect(results.filter(r => r.status === "fulfilled")).toHaveLength(1);
+    const next = (await store.claimDueDeliveries(1))[0]!;
+    expect(next).toMatchObject({ id: first.id, attempts: 2, attemptLimit: 2 });
+    await store.markDelivered(first.id, 200, first.attempts);
+    expect((await store.listDeliveries(user.id))[0]?.status).toBe("processing");
+    await store.markDelivered(next.id, 204, next.attempts);
+    expect((await store.listDeliveries(user.id))[0]?.status).toBe("delivered");
+    await expect(store.replayDelivery(user.id, first.id, 2)).rejects.toMatchObject({ statusCode: 409 });
+    await store.enqueueEvent(user.id, { ...event, idempotencyKey: "second-event" });
+    const page1 = await store.listDeliveries(user.id, 1, 1);
+    const page2 = await store.listDeliveries(user.id, 2, 1);
+    expect(page1).toHaveLength(1);
+    expect(page2).toHaveLength(1);
+    expect(page1[0]?.id).not.toBe(page2[0]?.id);
+    expect(await store.listDeliveries(other.id)).toEqual([]);
+  });
+
   it("ignores status updates from a worker whose claim expired", async () => {
     await queueOneEvent();
     const oldClaim = (await store.claimDueDeliveries(1))[0]!;

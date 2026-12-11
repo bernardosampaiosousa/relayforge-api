@@ -6,7 +6,7 @@ import { FakeStore } from "./fake-store.js";
 
 function job(attempts = 1): ClaimedDelivery {
   return {
-    id: "delivery-123", eventId: "event-123", attempts, eventType: "invoice.paid",
+    id: "delivery-123", eventId: "event-123", attempts, attemptLimit: 5, eventType: "invoice.paid",
     payload: { amount: 100 }, url: "https://example.com/hook", signingSecret: "test-signing-secret"
   };
 }
@@ -42,6 +42,13 @@ describe("Webhook worker", () => {
     const store = new FakeStore();
     await processDelivery(store, job(5), { async deliver() { throw new Error("timeout"); } });
     expect(store.failed).toEqual([{ id: "delivery-123", status: null, reason: "timeout", attempt: 5 }]);
+    expect(store.retrying).toEqual([]);
+  });
+
+  it("gives a manual replay exactly one extra attempt", async () => {
+    const store = new FakeStore();
+    await processDelivery(store, { ...job(6), attemptLimit: 6 }, { async deliver() { return 503; } });
+    expect(store.failed[0]).toMatchObject({ attempt: 6, status: 503 });
     expect(store.retrying).toEqual([]);
   });
 

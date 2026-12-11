@@ -92,6 +92,14 @@ curl -X POST http://localhost:3000/v1/events \
 
 Check the attempt history with `GET /v1/deliveries` and the same bearer token. A delivery succeeds on HTTP 2xx. Timeouts, network errors, HTTP 408/425/429, and 5xx responses are retried up to five times. Other 3xx/4xx responses are treated as permanent failures, since sending the same request again usually won't help.
 
+### Delivery operations
+
+- `GET /v1/deliveries?page=1&limit=20` returns an array (default page 1, limit 100). Ordering is by last update and ID; concurrent status changes can shift offset-based pages.
+- `PATCH /v1/endpoints/{id}` with `{"enabled":false}` stops matching new events and manual replays. Already queued or in-flight deliveries are not cancelled; publishing concurrent with the change may already have selected the endpoint. Re-enable with `true`.
+- `POST /v1/deliveries/{id}/replay` with `{"expectedAttempt":5}` schedules one additional attempt for an owned failed delivery whose attempt count matches. The destination must be enabled. The API returns 202 or 409 if no longer eligible; other users receive 404. The lifetime cap is ten attempts. Attempt numbers are never reset, so stale worker updates remain fenced out. The event ID and signing behavior are unchanged; receivers must still deduplicate events.
+
+Run `npm run db:migrate` before starting an updated API and worker; the existing idempotent schema script adds the attempt-limit column. Stop older workers before updating to avoid mixing retry policies.
+
 If you post the same event again with the same idempotency key and payload, you get the existing event ID. Changing the payload while reusing the key returns 409.
 
 ## Design notes

@@ -52,6 +52,7 @@ export interface ClaimedDelivery {
   url: string;
   signingSecret: string;
   attempts: number;
+  attemptLimit: number;
 }
 
 /** Domain-facing persistence interface. The worker and HTTP app can be tested without a database. */
@@ -60,8 +61,10 @@ export interface Repository {
   createUser(email: string, passwordHash: string): Promise<Account>;
   createEndpoint(userId: string, endpoint: NewWebhookEndpoint, secret: string): Promise<WebhookEndpoint>;
   listEndpoints(userId: string): Promise<WebhookEndpoint[]>;
+  setEndpointEnabled(userId: string, id: string, enabled: boolean): Promise<WebhookEndpoint>;
   enqueueEvent(userId: string, event: NewEvent): Promise<QueuedEvent>;
-  listDeliveries(userId: string): Promise<DeliverySummary[]>;
+  listDeliveries(userId: string, page?: number, limit?: number): Promise<DeliverySummary[]>;
+  replayDelivery(userId: string, id: string, expectedAttempt: number): Promise<void>;
   claimDueDeliveries(limit: number): Promise<ClaimedDelivery[]>;
   markDelivered(id: string, responseCode: number, attempt: number): Promise<void>;
   markFailed(id: string, responseCode: number | null, reason: string, attempt: number): Promise<void>;

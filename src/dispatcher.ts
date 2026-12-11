@@ -1,6 +1,6 @@
 import { signWebhook } from "./security.js";
 import { sendWebhook, UnsafeDestinationError } from "./network.js";
-import { MAX_ATTEMPTS, retryAtFrom } from "./retry.js";
+import { retryAtFrom } from "./retry.js";
 import type { ClaimedDelivery, Repository } from "./types.js";
 
 // Separates the HTTP call from delivery logic so tests can use a fake receiver.
@@ -46,7 +46,7 @@ export async function processDelivery(
     permanentFailure = !canRetry(status);
   }
 
-  if (permanentFailure || delivery.attempts >= MAX_ATTEMPTS) {
+  if (permanentFailure || delivery.attempts >= delivery.attemptLimit) {
     await repository.markFailed(delivery.id, status, reason, delivery.attempts);
   } else {
     await repository.markRetrying(delivery.id, status, reason, retryAtFrom(delivery.attempts, now), delivery.attempts);
