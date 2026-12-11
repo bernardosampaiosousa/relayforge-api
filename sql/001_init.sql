@@ -44,6 +44,9 @@ CREATE TABLE IF NOT EXISTS deliveries (
   UNIQUE (event_id, endpoint_id)
 );
 
+-- Additive for databases created by earlier versions.
+ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS attempt_limit INTEGER NOT NULL DEFAULT 5;
+
 CREATE INDEX IF NOT EXISTS deliveries_due ON deliveries(next_attempt_at)
   WHERE status IN ('pending', 'retrying', 'processing');
 

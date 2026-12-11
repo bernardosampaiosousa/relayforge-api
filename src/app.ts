@@ -32,6 +32,14 @@ const eventInputSchema = Type.Object({
   payload: Type.Record(Type.String(), Type.Any())
 }, { additionalProperties: false });
 
+const idParams = Type.Object({ id: Type.String({ format: "uuid" }) });
+const enabledInput = Type.Object({ enabled: Type.Boolean() }, { additionalProperties: false });
+const replayInput = Type.Object({ expectedAttempt: Type.Integer({ minimum: 1, maximum: 10 }) }, { additionalProperties: false });
+const deliveryQuery = Type.Object({
+  page: Type.Optional(Type.Integer({ minimum: 1, maximum: 10000, default: 1 })),
+  limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100, default: 100 }))
+}, { additionalProperties: false });
+
 const authResponseSchema = Type.Object({ token: Type.String(), tokenType: Type.Literal("Bearer") });
 const endpointSchema = Type.Object({
   id: Type.String(), userId: Type.String(), url: Type.String(),
@@ -146,6 +154,13 @@ export async function createApp({ repository, jwtSecret, logger = false }: AppOp
       security: [{ bearerAuth: [] }], response: { 200: Type.Array(endpointSchema) } }
   }, async request => repository.listEndpoints(request.user.sub));
 
+  app.patch<{ Params: Static<typeof idParams>; Body: Static<typeof enabledInput> }>("/v1/endpoints/:id", {
+    onRequest: authenticate,
+    schema: { tags: ["Endpoints"], summary: "Enable or disable future event deliveries",
+      security: [{ bearerAuth: [] }], params: idParams, body: enabledInput,
+      response: { 200: endpointSchema } }
+  }, async request => repository.setEndpointEnabled(request.user.sub, request.params.id, request.body.enabled));
+
   // Deduplicate client retries by idempotency key.
   app.post<{ Body: Static<typeof eventInputSchema> }>("/v1/events", {
     onRequest: authenticate,
@@ -158,15 +173,25 @@ export async function createApp({ repository, jwtSecret, logger = false }: AppOp
   });
 
   // Shows recent attempts for the signed-in user to troubleshoot failed webhooks.
-  app.get("/v1/deliveries", {
+  app.get<{ Querystring: Static<typeof deliveryQuery> }>("/v1/deliveries", {
     onRequest: authenticate,
-    schema: { tags: ["Deliveries"], summary: "View my latest 100 webhook deliveries", security: [{ bearerAuth: [] }],
+    schema: { tags: ["Deliveries"], summary: "View my webhook deliveries by page", security: [{ bearerAuth: [] }], querystring: deliveryQuery,
       response: { 200: Type.Array(Type.Object({
         id: Type.String(), eventId: Type.String(), eventType: Type.String(), endpointUrl: Type.String(),
         status: Type.String(), attempts: Type.Integer(), responseCode: Type.Union([Type.Integer(), Type.Null()]),
         lastError: Type.Union([Type.String(), Type.Null()]), updatedAt: Type.String()
       })) } }
-  }, async request => repository.listDeliveries(request.user.sub));
+  }, async request => repository.listDeliveries(request.user.sub, request.query.page, request.query.limit));
+
+  app.post<{ Params: Static<typeof idParams>; Body: Static<typeof replayInput> }>("/v1/deliveries/:id/replay", {
+    onRequest: authenticate,
+    schema: { tags: ["Deliveries"], summary: "Queue one additional attempt for a failed delivery",
+      security: [{ bearerAuth: [] }], params: idParams, body: replayInput,
+      response: { 202: Type.Object({ id: Type.String(), status: Type.Literal("pending") }) } }
+  }, async (request, reply) => {
+    await repository.replayDelivery(request.user.sub, request.params.id, request.body.expectedAttempt);
+    return reply.code(202).send({ id: request.params.id, status: "pending" });
+  });
 
   await app.ready();
   return app;

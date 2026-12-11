@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { Pool } from "pg";
 import { HttpError } from "./errors.js";
-import { MAX_ATTEMPTS } from "./retry.js";
 import type {
   Account, ClaimedDelivery, DeliverySummary, NewEvent, NewWebhookEndpoint,
   QueuedEvent, Repository, WebhookEndpoint
@@ -75,6 +74,15 @@ export class PgStore implements Repository {
     return result.rows.map(toEndpoint);
   }
 
+  async setEndpointEnabled(userId: string, id: string, enabled: boolean): Promise<WebhookEndpoint> {
+    const result = await this.pool.query<DbEndpoint>(
+      `UPDATE endpoints SET enabled = $3 WHERE id = $2 AND user_id = $1
+       RETURNING id, user_id, url, event_types, enabled, created_at`, [userId, id, enabled]
+    );
+    if (!result.rows[0]) throw new HttpError(404, "Endpoint not found");
+    return toEndpoint(result.rows[0]);
+  }
+
   // One transaction for the event and deliveries; duplicates return the original ID.
   async enqueueEvent(userId: string, event: NewEvent): Promise<QueuedEvent> {
     const client = await this.pool.connect();
@@ -121,7 +129,7 @@ export class PgStore implements Repository {
   }
 
   // Scope by user ID so tenants can't inspect each other's jobs.
-  async listDeliveries(userId: string): Promise<DeliverySummary[]> {
+  async listDeliveries(userId: string, page = 1, limit = 100): Promise<DeliverySummary[]> {
     const result = await this.pool.query<{
       id: string; event_id: string; event_type: string; url: string;
       status: DeliverySummary["status"]; attempts: number; response_code: number | null;
@@ -133,7 +141,7 @@ export class PgStore implements Repository {
        JOIN events ev ON ev.id = d.event_id
        JOIN endpoints ep ON ep.id = d.endpoint_id
        WHERE ev.user_id = $1
-       ORDER BY d.updated_at DESC LIMIT 100`, [userId]
+       ORDER BY d.updated_at DESC, d.id DESC LIMIT $2 OFFSET $3`, [userId, limit, (page - 1) * limit]
     );
     return result.rows.map(row => ({
       id: row.id, eventId: row.event_id, eventType: row.event_type,
@@ -143,15 +151,36 @@ export class PgStore implements Repository {
     }));
   }
 
+  async replayDelivery(userId: string, id: string, expectedAttempt: number): Promise<void> {
+    // Keep attempts monotonic: an expired worker must never match a replayed claim.
+    // Grant exactly one additional attempt, with a lifetime cap of ten.
+    const updated = await this.pool.query(
+      `UPDATE deliveries d SET status = 'pending', attempt_limit = d.attempts + 1,
+          next_attempt_at = now(), updated_at = now(), response_code = NULL, last_error = NULL
+       FROM events ev, endpoints ep
+       WHERE d.id = $2 AND d.event_id = ev.id AND d.endpoint_id = ep.id
+         AND ev.user_id = $1 AND ep.user_id = $1 AND ep.enabled
+         AND d.status = 'failed' AND d.attempts = $3 AND d.attempts < 10`,
+      [userId, id, expectedAttempt]
+    );
+    if (updated.rowCount === 1) return;
+    const owned = await this.pool.query(
+      `SELECT 1 FROM deliveries d JOIN events ev ON ev.id = d.event_id
+       WHERE d.id = $2 AND ev.user_id = $1`, [userId, id]
+    );
+    if (!owned.rowCount) throw new HttpError(404, "Delivery not found");
+    throw new HttpError(409, "Delivery is not eligible for replay");
+  }
+
   // SKIP LOCKED keeps workers from claiming the same job at the same time.
   async claimDueDeliveries(limit: number): Promise<ClaimedDelivery[]> {
     const result = await this.pool.query<{
-      id: string; event_id: string; attempts: number; event_type: string;
+      id: string; event_id: string; attempts: number; attempt_limit: number; event_type: string;
       payload: Record<string, unknown>; url: string; signing_secret: string;
     }>(
       `WITH exhausted AS (
          SELECT id FROM deliveries
-         WHERE attempts >= $2 AND (
+         WHERE attempts >= attempt_limit AND (
            (status IN ('pending', 'retrying') AND next_attempt_at <= now())
            OR (status = 'processing' AND updated_at < now() - INTERVAL '3 minutes')
          )
@@ -162,7 +191,7 @@ export class PgStore implements Repository {
          FROM exhausted e WHERE d.id = e.id
        ), picked AS (
          SELECT id FROM deliveries
-         WHERE attempts < $2 AND (
+         WHERE attempts < attempt_limit AND (
            (status IN ('pending', 'retrying') AND next_attempt_at <= now())
            OR (status = 'processing' AND updated_at < now() - INTERVAL '3 minutes')
          )
@@ -172,15 +201,15 @@ export class PgStore implements Repository {
          UPDATE deliveries d SET status = 'processing', attempts = attempts + 1, updated_at = now()
          FROM picked p WHERE d.id = p.id RETURNING d.*
        )
-       SELECT d.id, d.event_id, d.attempts, ev.event_type, ev.payload, ep.url, ep.signing_secret
+       SELECT d.id, d.event_id, d.attempts, d.attempt_limit, ev.event_type, ev.payload, ep.url, ep.signing_secret
        FROM updated d
        JOIN events ev ON ev.id = d.event_id
-       JOIN endpoints ep ON ep.id = d.endpoint_id`, [limit, MAX_ATTEMPTS]
+       JOIN endpoints ep ON ep.id = d.endpoint_id`, [limit]
     );
     return result.rows.map(row => ({
       id: row.id, eventId: row.event_id, attempts: row.attempts,
       eventType: row.event_type, payload: row.payload, url: row.url,
-      signingSecret: row.signing_secret
+      signingSecret: row.signing_secret, attemptLimit: row.attempt_limit
     }));
   }
 

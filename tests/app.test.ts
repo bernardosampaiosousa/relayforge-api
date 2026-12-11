@@ -125,6 +125,41 @@ describe("RelayForge HTTP API", () => {
     expect(others.json()).toEqual([]);
   });
 
+  it("paginates deliveries and protects endpoint and replay operations", async () => {
+    const headers = { authorization: `Bearer ${await register()}` };
+    const other = { authorization: `Bearer ${await register("other@example.com")}` };
+    const endpoint = (await app.inject({ method: "POST", url: "/v1/endpoints", headers,
+      payload: { url: "https://example.com/hooks", eventTypes: ["order.created"] } })).json();
+    const publish = (key: string) => app.inject({ method: "POST", url: "/v1/events", headers,
+      payload: { type: "order.created", idempotencyKey: key, payload: {} } });
+    await publish("event-key-1");
+    await publish("event-key-2");
+    const first = (await app.inject({ url: "/v1/deliveries?page=1&limit=1", headers })).json();
+    const second = (await app.inject({ url: "/v1/deliveries?page=2&limit=1", headers })).json();
+    expect(first).toHaveLength(1);
+    expect(second).toHaveLength(1);
+    expect(first[0].id).not.toBe(second[0].id);
+    expect((await app.inject({ url: "/v1/deliveries?limit=101", headers })).statusCode).toBe(400);
+
+    const patch = (auth: typeof headers, enabled: boolean) => app.inject({
+      method: "PATCH", url: "/v1/endpoints/" + endpoint.id, headers: auth, payload: { enabled }
+    });
+    expect((await patch(other, false)).statusCode).toBe(404);
+    expect((await patch(headers, false)).json().enabled).toBe(false);
+    expect((await publish("event-key-3")).json().deliveriesQueued).toBe(0);
+    const delivery = store.deliveries[0]!;
+    delivery.status = "failed";
+    delivery.attempts = 5;
+    const replay = (auth: typeof headers) => app.inject({ method: "POST",
+      url: "/v1/deliveries/" + delivery.id + "/replay", headers: auth, payload: { expectedAttempt: 5 } });
+    expect((await replay(other)).statusCode).toBe(404);
+    expect((await replay(headers)).statusCode).toBe(409);
+    expect((await patch(headers, true)).json().enabled).toBe(true);
+    expect((await replay(headers)).statusCode).toBe(202);
+    expect((await replay(headers)).statusCode).toBe(409);
+    expect(delivery.attempts).toBe(5);
+  });
+
   it("does not expose another account's endpoints", async () => {
     const firstToken = await register();
     const secondToken = await register("someoneelse@example.com");
